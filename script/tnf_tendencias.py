@@ -6,8 +6,8 @@ com a URL da API em TNF_API_URL e o email e a senha lidos do SSM (spec 10 da
 infraestrutura, seção 8).
 
 Para nomes começados por "Cento de" sem série suficiente, tenta uma segunda
-consulta pelo nome do doce. Registra o termo consultado em termo_trends e, quando
-há dados, o termo que retornou a série.
+consulta pelos sabores informados depois do prefixo. Se houver mais de um sabor,
+usa o que tiver maior interesse relativo médio e registra o termo em termo_trends.
 
 Falhas da API, produto repetido ou nenhum produto com dados são bloqueantes. Um
 produto sem dados no Trends não bloqueia: vai para as rejeições como aviso e
@@ -40,15 +40,21 @@ TERMO_REFERENCIA_PADRAO = "Bolo de Chocolate"
 logger = logging.getLogger("tnf_dataset")
 
 
-def termo_alternativo_trends(nome):
-    """Remove o prefixo de embalagem "Cento de" para uma segunda busca mais ampla."""
+def termos_alternativos_trends(nome):
+    """Remove "Cento de" e separa sabores alternativos indicados no nome."""
     nome = str(nome).strip()
-    alternativo = re.sub(
+    base = re.sub(
         r"^cento\s+de\s+", "", nome, count=1, flags=re.IGNORECASE
     ).strip()
-    if alternativo and alternativo.casefold() != nome.casefold():
-        return alternativo
-    return None
+    if not base or base.casefold() == nome.casefold():
+        return []
+    termos = re.split(r"\s*(?:/|,)\s*|\s+e\s+", base, flags=re.IGNORECASE)
+    unicos = {}
+    for termo in termos:
+        termo = termo.strip()
+        if termo and termo.casefold() != nome.casefold():
+            unicos.setdefault(termo.casefold(), termo)
+    return list(unicos.values())
 
 
 def listar_produtos(sessao, url):
@@ -178,9 +184,9 @@ def coletar(destino, url, email, senha, ambiente, prazo=None, cliente=None, dorm
 
         alternativas = {}
         for nome in sem_dados_exatos:
-            termo_alternativo = termo_alternativo_trends(nome)
-            if termo_alternativo:
-                alternativas[nome] = termo_alternativo
+            termos_alternativos = termos_alternativos_trends(nome)
+            if termos_alternativos:
+                alternativas[nome] = termos_alternativos
         sem_alternativa = [nome for nome in sem_dados_exatos if nome not in alternativas]
         for nome in sem_alternativa:
             linha = produtos[produtos["produto_nome"] == nome].iloc[0]
@@ -193,11 +199,15 @@ def coletar(destino, url, email, senha, ambiente, prazo=None, cliente=None, dorm
             )
 
         if alternativas:
-            nomes_alternativos = list(dict.fromkeys(alternativas.values()))
+            termos_unicos = list(dict.fromkeys(
+                termo for termos in alternativas.values() for termo in termos
+            ))
             lotes_alternativos = [
-                nomes_alternativos[i:i + TAMANHO_LOTE]
-                for i in range(0, len(nomes_alternativos), TAMANHO_LOTE)
+                termos_unicos[i:i + TAMANHO_LOTE]
+                for i in range(0, len(termos_unicos), TAMANHO_LOTE)
             ]
+            series_alternativas = {nome: {} for nome in alternativas}
+            lotes_alternativos_falhos = set()
             prazo.garantir(rejeicoes, comum.INTERVALO_ENTRE_CONSULTAS)
             dormir(comum.INTERVALO_ENTRE_CONSULTAS)
             for indice_lote, termos_alternativos in enumerate(lotes_alternativos):
@@ -211,50 +221,50 @@ def coletar(destino, url, email, senha, ambiente, prazo=None, cliente=None, dorm
                     len(lotes_alternativos),
                     ", ".join(termos_alternativos),
                 )
-                for nome, termo in alternativas.items():
-                    if termo in termos_alternativos:
-                        produtos.loc[produtos["produto_nome"] == nome, "termo_trends"] = termo
-
                 dados_lote = comum.series_mensais_lote(cliente, termos_lote, prazo, rejeicoes, dormir)
-                nomes_por_termo = {
-                    termo: [nome for nome, alternativo in alternativas.items() if alternativo == termo]
-                    for termo in termos_alternativos
-                }
                 if dados_lote is None:
-                    for termo, nomes_termo in nomes_por_termo.items():
-                        for nome in nomes_termo:
-                            linha = produtos[produtos["produto_nome"] == nome].iloc[0]
-                            rejeicoes.registrar(
-                                "coleta externa",
-                                f"Não foi possível validar o termo alternativo '{termo}'; a consulta cadastrada também não teve dados suficientes",
-                                linha["produto_id"],
-                                nome,
-                                "aviso",
-                            )
+                    lotes_alternativos_falhos.update(termos_alternativos)
                 else:
                     if termo_referencia not in dados_lote.columns:
                         rejeicoes.bloquear("estrutural", "o Google Trends não retornou a referência comum do lote alternativo")
                     dados_lote = dados_lote.reindex(meses_esperados)
                     serie_ref = dados_lote[termo_referencia].astype("float64")
-                    for termo, nomes_termo in nomes_por_termo.items():
-                        serie = dados_lote[termo].astype("float64")
-                        for nome in nomes_termo:
-                            linha = produtos[produtos["produto_nome"] == nome].iloc[0]
-                            if serie.dropna().empty or (serie.fillna(0) == 0).all():
-                                rejeicoes.registrar(
-                                    "coleta externa",
-                                    f"Sem dados suficientes no Google Trends para o termo cadastrado e a alternativa '{termo}' nos últimos 12 meses",
-                                    linha["produto_id"],
-                                    nome,
-                                    "aviso",
-                                )
-                            else:
-                                series[nome] = serie
-                                series_referencia[nome] = (serie.div(serie_ref.where(serie_ref > 0)).mul(100)).round(2)
-                                logger.info("[google_trends] produto '%s' associado ao termo alternativo '%s'.", nome, termo)
+                    for termo in termos_alternativos:
+                        coluna_termo = next(
+                            (coluna for coluna in dados_lote.columns if coluna.casefold() == termo.casefold()),
+                            termo,
+                        )
+                        serie = dados_lote[coluna_termo].astype("float64")
+                        if serie.dropna().empty or (serie.fillna(0) == 0).all():
+                            continue
+                        relativo = (serie.div(serie_ref.where(serie_ref > 0)).mul(100)).round(2)
+                        for nome, termos_nome in alternativas.items():
+                            if termo in termos_nome:
+                                series_alternativas[nome][termo] = (serie.copy(), relativo.copy())
                 if indice_lote < len(lotes_alternativos) - 1:
                     prazo.garantir(rejeicoes, comum.INTERVALO_ENTRE_CONSULTAS)
                     dormir(comum.INTERVALO_ENTRE_CONSULTAS)
+
+            for nome, termos_nome in alternativas.items():
+                candidatas = series_alternativas[nome]
+                if candidatas:
+                    termo_escolhido, (serie, relativo) = max(
+                        candidatas.items(),
+                        key=lambda item: item[1][1].mean()
+                        if item[1][1].notna().any() else float("-inf"),
+                    )
+                    series[nome] = serie
+                    series_referencia[nome] = relativo
+                    produtos.loc[produtos["produto_nome"] == nome, "termo_trends"] = termo_escolhido
+                    logger.info("[google_trends] produto '%s' associado ao termo alternativo '%s'.", nome, termo_escolhido)
+                else:
+                    linha = produtos[produtos["produto_nome"] == nome].iloc[0]
+                    if any(termo in lotes_alternativos_falhos for termo in termos_nome):
+                        motivo = f"Não foi possível validar os termos alternativos {', '.join(termos_nome)}; a consulta cadastrada também não teve dados suficientes"
+                    else:
+                        motivo = f"Sem dados suficientes para '{nome}' nem para os termos alternativos {', '.join(termos_nome)} nos últimos 12 meses"
+                    rejeicoes.registrar("coleta externa", motivo, linha["produto_id"], nome, "aviso")
+                    produtos.loc[produtos["produto_nome"] == nome, "termo_trends"] = ", ".join(termos_nome)
 
         if not series:
             rejeicoes.bloquear("coleta externa", "nenhum produto retornou dados válidos do Google Trends")
