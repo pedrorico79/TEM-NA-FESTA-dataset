@@ -1,14 +1,15 @@
 # Tendências dos produtos do sistema no Google Trends
 
-Este repositório coleta os produtos ativos e inativos não deletados do Tem na Festa pela API do backend e consulta o nome cadastrado de cada produto no Google Trends. O coletor não usa a planilha `aquisicao_alimentar_por_unidade_da_federacao.xls`; ela permanece apenas como arquivo histórico e não é incluída no pacote da Lambda.
+Este repositório coleta os produtos ativos e inativos não deletados do Tem na Festa pela API do backend e consulta seus nomes no Google Trends. Para nomes iniciados com `Cento de` sem dados, tenta uma segunda busca pelo nome do doce. O coletor não usa a planilha `aquisicao_alimentar_por_unidade_da_federacao.xls`; ela permanece apenas como arquivo histórico e não é incluída no pacote da Lambda.
 
 ## Fluxo de dados
 
 1. A API do sistema devolve os produtos ativos e inativos não deletados (`id`, `nome`, `precoVenda` e `ativo`); a consulta não envia o filtro `ativos=true`.
 2. O coletor consulta até quatro produtos por lote junto de uma referência comum (padrão: `Bolo de Chocolate`) para obter séries na mesma escala, em São Paulo (`BR-SP`).
-3. O índice `interesse_relativo_referencia` é a razão produto/referência × 100. Ele ajuda a comparar os lotes, mas continua sendo um índice relativo do Trends, não volume absoluto de buscas.
-4. O coletor grava o CSV bruto e as representações JSON Lines no layout bronze.
-4. A infraestrutura cadastra as tabelas no Glue e consulta os dados pelo Athena.
+3. Se o nome completo começar com `Cento de` e não tiver série suficiente, uma segunda consulta tenta somente o nome do doce. O produto continua identificado pelo nome e ID originais; `termo_trends` guarda o termo final consultado e, quando há série, o termo que retornou os dados.
+4. O índice `interesse_relativo_referencia` é a razão produto/referência × 100. Ele ajuda a comparar os lotes, mas continua sendo um índice relativo do Trends, não volume absoluto de buscas.
+5. O coletor grava o CSV bruto e as representações JSON Lines no layout bronze.
+6. A infraestrutura cadastra as tabelas no Glue e consulta os dados pelo Athena.
 
 ## Arquivos principais
 
@@ -45,7 +46,7 @@ arquivos-gerados/datasets/tendencias_produtos/
 └── rejeicoes/env=local/data_coleta=AAAA-MM-DD/rejeicoes.jsonl
 ```
 
-`catalogo.jsonl` contém todos os produtos e seu status ativo/inativo. `serie.jsonl` e `resumo.jsonl` incluem `produto_ativo`, o termo de referência e as métricas relativas para os produtos com dados; itens sem dados no Trends ficam nas rejeições como aviso, mas continuam preservados no catálogo.
+`catalogo.jsonl` contém todos os produtos, seu status ativo/inativo e o último termo consultado em `termo_trends`. `serie.jsonl` e `resumo.jsonl` incluem `produto_ativo`, o termo que retornou dados, o termo de referência e as métricas relativas para os produtos com dados; itens sem dados no Trends ficam nas rejeições como aviso, mas continuam preservados no catálogo.
 
 ## Execução na AWS
 
@@ -57,7 +58,7 @@ Na infraestrutura, rode `infra dataset run dev` ou `infra dataset run prod` para
 
 O endpoint do backend lista ativos e inativos não deletados quando o parâmetro `ativos` é omitido. O coletor preserva `produto_ativo` e gera `catalogo.jsonl`; produtos deletados logicamente continuam fora do catálogo. Na massa de demonstração, Cheesecake, Donut e Cupcake são inativos para exercitar a dashboard comercial.
 
-Os produtos são consultados em lotes com uma referência comum (`TNF_TRENDS_REFERENCIA`, padrão `Bolo de Chocolate`). A série inclui o índice nativo do Trends e `interesse_relativo_referencia`, razão entre produto e referência. A métrica relativa permite comparar lotes com mais cuidado; ela não representa buscas absolutas, vendas ou número de pessoas.
+Os produtos são consultados em lotes com uma referência comum (`TNF_TRENDS_REFERENCIA`, padrão `Bolo de Chocolate`). Se `Cento de <doce>` não tiver dados, o coletor tenta `<doce>` uma vez; `termo_trends` registra o termo final consultado e, nos produtos com série, qual termo a retornou. A série inclui o índice nativo do Trends e `interesse_relativo_referencia`, razão entre produto e referência. A métrica relativa permite comparar lotes com mais cuidado; ela não representa buscas absolutas, vendas ou número de pessoas.
 
 ## Saídas locais para Grafana
 

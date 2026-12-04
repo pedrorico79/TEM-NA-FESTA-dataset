@@ -155,6 +155,8 @@ def series_mensais_lote(cliente, termos, prazo, rejeicoes, dormir=time.sleep):
     O Google Trends normaliza todos os termos da mesma requisição pela mesma
     escala. O coletor inclui uma referência comum em cada lote e calcula a
     razão produto/referência para permitir comparação aproximada entre lotes.
+    Se o Trends omitir um termo, a coluna fica como NaN para permitir uma busca
+    alternativa daquele produto; a referência ausente invalida o lote.
     """
     termos = list(dict.fromkeys(termos))
     if not termos or len(termos) > 5:
@@ -164,10 +166,12 @@ def series_mensais_lote(cliente, termos, prazo, rejeicoes, dormir=time.sleep):
         try:
             cliente.build_payload(termos, cat=0, timeframe="today 12-m", geo="BR-SP")
             dados = cliente.interest_over_time()
-            ausentes = [termo for termo in termos if termo not in dados.columns]
-            if dados.empty or ausentes:
-                raise ValueError("o Google Trends não retornou todos os termos do lote")
-            return dados[termos].resample("MS").mean().round(2)
+            if dados.empty or termos[0] not in dados.columns:
+                raise ValueError("o Google Trends não retornou dados ou a referência comum do lote")
+            # O Trends pode omitir um termo de baixo volume sem invalidar as
+            # demais consultas. Mantém a coluna ausente como NaN para permitir
+            # que a coleta tente um termo alternativo para aquele produto.
+            return dados.reindex(columns=termos).resample("MS").mean().round(2)
         except ColetaInterrompida:
             raise
         except Exception as erro:
@@ -257,6 +261,7 @@ def registros_serie(df, colunas_meses, data_coleta):
             serie.append(
                 {
                     "produto_id": linha["produto_id"],
+                    "termo_trends": linha["termo_trends"],
                     "produto_ativo": bool(linha["produto_ativo"]),
                     "termo_referencia": linha["termo_referencia"],
                     "mes_referencia": mes,

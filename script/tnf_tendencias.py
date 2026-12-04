@@ -5,6 +5,10 @@ login da API no .env (grava em arquivos-gerados/). Na AWS: a Lambda do ambiente,
 com a URL da API em TNF_API_URL e o email e a senha lidos do SSM (spec 10 da
 infraestrutura, seção 8).
 
+Para nomes começados por "Cento de" sem série suficiente, tenta uma segunda
+consulta pelo nome do doce. Registra o termo consultado em termo_trends e, quando
+há dados, o termo que retornou a série.
+
 Falhas da API, produto repetido ou nenhum produto com dados são bloqueantes. Um
 produto sem dados no Trends não bloqueia: vai para as rejeições como aviso e
 fica de fora da coleta ("Sem dados suficientes", EBD, seção 5).
@@ -12,6 +16,7 @@ fica de fora da coleta ("Sem dados suficientes", EBD, seção 5).
 
 import logging
 import os
+import re
 import sys
 import time
 
@@ -27,12 +32,23 @@ TIMEOUT_API = 30
 TAMANHO_PAGINA = 100
 MAXIMO_PAGINAS = 50
 QUANTIDADE_MESES = 12
-COLUNAS_INICIAIS = ["produto_id", "produto_nome", "produto_ativo", "preco_venda", "termo_referencia", "data_coleta"]
+COLUNAS_INICIAIS = ["produto_id", "produto_nome", "termo_trends", "produto_ativo", "preco_venda", "termo_referencia", "data_coleta"]
 METRICAS_COMPARAVEIS = ["interesse_relativo_referencia_media", "interesse_relativo_referencia_pico"]
 TAMANHO_LOTE = 4
 TERMO_REFERENCIA_PADRAO = "Bolo de Chocolate"
 
 logger = logging.getLogger("tnf_dataset")
+
+
+def termo_alternativo_trends(nome):
+    """Remove o prefixo de embalagem "Cento de" para uma segunda busca mais ampla."""
+    nome = str(nome).strip()
+    alternativo = re.sub(
+        r"^cento\s+de\s+", "", nome, count=1, flags=re.IGNORECASE
+    ).strip()
+    if alternativo and alternativo.casefold() != nome.casefold():
+        return alternativo
+    return None
 
 
 def listar_produtos(sessao, url):
@@ -126,10 +142,12 @@ def coletar(destino, url, email, senha, ambiente, prazo=None, cliente=None, dorm
         series = {}
         series_referencia = {}
         nomes = produtos["produto_nome"].drop_duplicates().tolist()
+        produtos.insert(2, "termo_trends", produtos["produto_nome"])
         termo_referencia = os.getenv("TNF_TRENDS_REFERENCIA", TERMO_REFERENCIA_PADRAO).strip()
         if not termo_referencia:
             rejeicoes.bloquear("configuração", "TNF_TRENDS_REFERENCIA não pode ser vazio")
         lotes = [nomes[i:i + TAMANHO_LOTE] for i in range(0, len(nomes), TAMANHO_LOTE)]
+        sem_dados_exatos = []
 
         for indice_lote, nomes_lote in enumerate(lotes):
             correspondente = next((n for n in nomes_lote if n.casefold() == termo_referencia.casefold()), None)
@@ -140,7 +158,7 @@ def coletar(destino, url, email, senha, ambiente, prazo=None, cliente=None, dorm
             if dados_lote is None:
                 for nome in nomes_lote:
                     linha = produtos[produtos["produto_nome"] == nome].iloc[0]
-                    rejeicoes.registrar("coleta externa", "Lote sem dados suficientes no Google Trends", linha["produto_id"], nome, "aviso")
+                    rejeicoes.registrar("coleta externa", "Não foi possível validar a consulta do lote no Google Trends", linha["produto_id"], nome, "aviso")
             else:
                 if referencia_lote not in dados_lote.columns:
                     rejeicoes.bloquear("estrutural", "o Google Trends não retornou a referência comum do lote")
@@ -150,20 +168,93 @@ def coletar(destino, url, email, senha, ambiente, prazo=None, cliente=None, dorm
                     termo_consultado = referencia_lote if nome.casefold() == termo_referencia.casefold() else nome
                     serie = dados_lote[termo_consultado].astype("float64")
                     if serie.dropna().empty or (serie.fillna(0) == 0).all():
-                        linha = produtos[produtos["produto_nome"] == nome].iloc[0]
-                        rejeicoes.registrar(
-                            "coleta externa",
-                            "Sem dados suficientes no Google Trends nos últimos 12 meses",
-                            linha["produto_id"],
-                            nome,
-                            "aviso",
-                        )
+                        sem_dados_exatos.append(nome)
                     else:
                         series[nome] = serie
                         series_referencia[nome] = (serie.div(serie_ref.where(serie_ref > 0)).mul(100)).round(2)
             if indice_lote < len(lotes) - 1:
                 prazo.garantir(rejeicoes, comum.INTERVALO_ENTRE_CONSULTAS)
                 dormir(comum.INTERVALO_ENTRE_CONSULTAS)
+
+        alternativas = {}
+        for nome in sem_dados_exatos:
+            termo_alternativo = termo_alternativo_trends(nome)
+            if termo_alternativo:
+                alternativas[nome] = termo_alternativo
+        sem_alternativa = [nome for nome in sem_dados_exatos if nome not in alternativas]
+        for nome in sem_alternativa:
+            linha = produtos[produtos["produto_nome"] == nome].iloc[0]
+            rejeicoes.registrar(
+                "coleta externa",
+                f"Sem dados suficientes no Google Trends nos últimos 12 meses para '{nome}'",
+                linha["produto_id"],
+                nome,
+                "aviso",
+            )
+
+        if alternativas:
+            nomes_alternativos = list(dict.fromkeys(alternativas.values()))
+            lotes_alternativos = [
+                nomes_alternativos[i:i + TAMANHO_LOTE]
+                for i in range(0, len(nomes_alternativos), TAMANHO_LOTE)
+            ]
+            prazo.garantir(rejeicoes, comum.INTERVALO_ENTRE_CONSULTAS)
+            dormir(comum.INTERVALO_ENTRE_CONSULTAS)
+            for indice_lote, termos_alternativos in enumerate(lotes_alternativos):
+                termos_lote = [termo_referencia] + [
+                    termo for termo in termos_alternativos
+                    if termo.casefold() != termo_referencia.casefold()
+                ]
+                logger.info(
+                    "[google_trends] consultando alternativas %s/%s: %s",
+                    indice_lote + 1,
+                    len(lotes_alternativos),
+                    ", ".join(termos_alternativos),
+                )
+                for nome, termo in alternativas.items():
+                    if termo in termos_alternativos:
+                        produtos.loc[produtos["produto_nome"] == nome, "termo_trends"] = termo
+
+                dados_lote = comum.series_mensais_lote(cliente, termos_lote, prazo, rejeicoes, dormir)
+                nomes_por_termo = {
+                    termo: [nome for nome, alternativo in alternativas.items() if alternativo == termo]
+                    for termo in termos_alternativos
+                }
+                if dados_lote is None:
+                    for termo, nomes_termo in nomes_por_termo.items():
+                        for nome in nomes_termo:
+                            linha = produtos[produtos["produto_nome"] == nome].iloc[0]
+                            rejeicoes.registrar(
+                                "coleta externa",
+                                f"Não foi possível validar o termo alternativo '{termo}'; a consulta cadastrada também não teve dados suficientes",
+                                linha["produto_id"],
+                                nome,
+                                "aviso",
+                            )
+                else:
+                    if termo_referencia not in dados_lote.columns:
+                        rejeicoes.bloquear("estrutural", "o Google Trends não retornou a referência comum do lote alternativo")
+                    dados_lote = dados_lote.reindex(meses_esperados)
+                    serie_ref = dados_lote[termo_referencia].astype("float64")
+                    for termo, nomes_termo in nomes_por_termo.items():
+                        serie = dados_lote[termo].astype("float64")
+                        for nome in nomes_termo:
+                            linha = produtos[produtos["produto_nome"] == nome].iloc[0]
+                            if serie.dropna().empty or (serie.fillna(0) == 0).all():
+                                rejeicoes.registrar(
+                                    "coleta externa",
+                                    f"Sem dados suficientes no Google Trends para o termo cadastrado e a alternativa '{termo}' nos últimos 12 meses",
+                                    linha["produto_id"],
+                                    nome,
+                                    "aviso",
+                                )
+                            else:
+                                series[nome] = serie
+                                series_referencia[nome] = (serie.div(serie_ref.where(serie_ref > 0)).mul(100)).round(2)
+                                logger.info("[google_trends] produto '%s' associado ao termo alternativo '%s'.", nome, termo)
+                if indice_lote < len(lotes_alternativos) - 1:
+                    prazo.garantir(rejeicoes, comum.INTERVALO_ENTRE_CONSULTAS)
+                    dormir(comum.INTERVALO_ENTRE_CONSULTAS)
 
         if not series:
             rejeicoes.bloquear("coleta externa", "nenhum produto retornou dados válidos do Google Trends")
