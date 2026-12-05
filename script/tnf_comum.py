@@ -10,13 +10,17 @@ import json
 import logging
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 
 import pandas as pd
 
 FUSO = "America/Sao_Paulo"
 
 MAX_TENTATIVAS = 3
-INTERVALO_ENTRE_CONSULTAS = 20
+# O limite da interface usada pelo pytrends não é publicado. O projeto
+# pytrends relata 60 s entre chamadas como intervalo empírico após 429.
+INTERVALO_ENTRE_CONSULTAS = 60
 ESPERA_BASE_NOVA_TENTATIVA = 60
 # Com menos que isso de prazo, a Lambda não começa outra consulta (spec 10 da
 # infra, seção 3, item 6).
@@ -124,12 +128,54 @@ def cliente_trends():
     return TrendReq(hl="pt-BR", tz=180)
 
 
+def _eh_429(erro):
+    resposta = getattr(erro, "response", None)
+    status = getattr(resposta, "status_code", None) or getattr(erro, "code", None)
+    return str(status) == "429" or "429" in str(erro) or "toomanyrequests" in erro.__class__.__name__.casefold()
+
+
+def _espera_nova_tentativa(erro, tentativa):
+    espera = ESPERA_BASE_NOVA_TENTATIVA * tentativa
+    resposta = getattr(erro, "response", None)
+    cabecalhos = getattr(resposta, "headers", {}) or {}
+    indicado = cabecalhos.get("Retry-After")
+    try:
+        espera = max(espera, int(float(indicado)))
+    except (TypeError, ValueError):
+        try:
+            data_retentativa = parsedate_to_datetime(indicado)
+            if data_retentativa.tzinfo is None:
+                data_retentativa = data_retentativa.replace(tzinfo=timezone.utc)
+            espera = max(espera, int((data_retentativa - datetime.now(timezone.utc)).total_seconds()))
+        except (TypeError, ValueError, OverflowError):
+            pass
+    return espera
+
+
+def _registrar_recuperacao(falhas, consulta, tentativa):
+    if not falhas:
+        return
+    quantidade_429 = sum(_eh_429(erro) for erro in falhas)
+    if quantidade_429:
+        motivo = f"após HTTP 429 em {quantidade_429} tentativa(s)"
+    else:
+        motivo = f"após {len(falhas)} tentativa(s) com falha"
+    logger.warning(
+        "[google_trends] consulta de %s recuperada na tentativa %s/%s %s.",
+        consulta,
+        tentativa,
+        MAX_TENTATIVAS,
+        motivo,
+    )
+
+
 def serie_mensal(cliente, termo, prazo, rejeicoes, dormir=time.sleep):
     """Popularidade mensal do termo em SP nos últimos 12 meses, ou None.
 
     Até três tentativas, com espera crescente entre elas (EBD, seção 4.2,
     coleta externa). Antes de cada consulta e de cada espera, confere o prazo.
     """
+    falhas = []
     for tentativa in range(1, MAX_TENTATIVAS + 1):
         prazo.garantir(rejeicoes, 0)
         try:
@@ -137,15 +183,31 @@ def serie_mensal(cliente, termo, prazo, rejeicoes, dormir=time.sleep):
             dados = cliente.interest_over_time()
             if dados.empty or termo not in dados.columns:
                 raise ValueError("o Google Trends não retornou dados")
+            _registrar_recuperacao(falhas, f"termo '{termo}'", tentativa)
             return dados[termo].resample("MS").mean().round(2)
         except ColetaInterrompida:
             raise
         except Exception as erro:  # o pytrends levanta exceções variadas, inclusive 429
-            logger.warning("Tentativa %s de %s falhou para '%s': %s", tentativa, MAX_TENTATIVAS, termo, erro)
+            falhas.append(erro)
             if tentativa < MAX_TENTATIVAS:
-                espera = ESPERA_BASE_NOVA_TENTATIVA * tentativa
+                espera = _espera_nova_tentativa(erro, tentativa)
                 prazo.garantir(rejeicoes, espera)
+                logger.info(
+                    "[google_trends] tentativa %s/%s para o termo '%s' falhou; nova tentativa em %s s: %s",
+                    tentativa,
+                    MAX_TENTATIVAS,
+                    termo,
+                    espera,
+                    erro,
+                )
                 dormir(espera)
+            else:
+                logger.error(
+                    "[google_trends] consulta do termo '%s' falhou após %s tentativas: %s",
+                    termo,
+                    MAX_TENTATIVAS,
+                    erro,
+                )
     return None
 
 
@@ -161,6 +223,7 @@ def series_mensais_lote(cliente, termos, prazo, rejeicoes, dormir=time.sleep):
     termos = list(dict.fromkeys(termos))
     if not termos or len(termos) > 5:
         rejeicoes.bloquear("estrutural", "lote do Google Trends precisa ter de 1 a 5 termos")
+    falhas = []
     for tentativa in range(1, MAX_TENTATIVAS + 1):
         prazo.garantir(rejeicoes, 0)
         try:
@@ -171,15 +234,31 @@ def series_mensais_lote(cliente, termos, prazo, rejeicoes, dormir=time.sleep):
             # O Trends pode omitir um termo de baixo volume sem invalidar as
             # demais consultas. Mantém a coluna ausente como NaN para permitir
             # que a coleta tente um termo alternativo para aquele produto.
+            _registrar_recuperacao(falhas, f"lote de {len(termos)} termos", tentativa)
             return dados.reindex(columns=termos).resample("MS").mean().round(2)
         except ColetaInterrompida:
             raise
         except Exception as erro:
-            logger.warning("Tentativa %s de %s falhou para lote de %s termos: %s", tentativa, MAX_TENTATIVAS, len(termos), erro)
+            falhas.append(erro)
             if tentativa < MAX_TENTATIVAS:
-                espera = ESPERA_BASE_NOVA_TENTATIVA * tentativa
+                espera = _espera_nova_tentativa(erro, tentativa)
                 prazo.garantir(rejeicoes, espera)
+                logger.info(
+                    "[google_trends] tentativa %s/%s do lote de %s termos falhou; nova tentativa em %s s: %s",
+                    tentativa,
+                    MAX_TENTATIVAS,
+                    len(termos),
+                    espera,
+                    erro,
+                )
                 dormir(espera)
+            else:
+                logger.error(
+                    "[google_trends] lote de %s termos falhou após %s tentativas: %s",
+                    len(termos),
+                    MAX_TENTATIVAS,
+                    erro,
+                )
     return None
 
 

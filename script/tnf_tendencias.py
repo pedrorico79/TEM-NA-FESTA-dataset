@@ -256,7 +256,12 @@ def coletar(destino, url, email, senha, ambiente, prazo=None, cliente=None, dorm
                     series[nome] = serie
                     series_referencia[nome] = relativo
                     produtos.loc[produtos["produto_nome"] == nome, "termo_trends"] = termo_escolhido
-                    logger.info("[google_trends] produto '%s' associado ao termo alternativo '%s'.", nome, termo_escolhido)
+                    logger.warning(
+                        "[google_trends] produto '%s': o termo cadastrado não teve dados; "
+                        "a busca alternativa '%s' encontrou dados e o produto foi incluído.",
+                        nome,
+                        termo_escolhido,
+                    )
                 else:
                     linha = produtos[produtos["produto_nome"] == nome].iloc[0]
                     if any(termo in lotes_alternativos_falhos for termo in termos_nome):
