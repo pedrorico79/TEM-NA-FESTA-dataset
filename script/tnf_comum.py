@@ -1,8 +1,8 @@
 """Partes comuns da coleta de produtos ativos do Tem Na Festa e Google Trends.
 
 O coletor consulta o nome cadastrado no sistema, aplica as métricas e regras
-comuns, e grava o CSV bruto e as versões JSON Lines (resumo, série mensal e
-rejeições) numa pasta local ou no bucket bronze, sob a partição data_coleta.
+comuns, e grava o CSV bruto e as versões JSON Lines (resumo, séries mensal e
+semanal e rejeições) numa pasta local ou no bucket bronze, sob data_coleta.
 """
 
 import io
@@ -211,14 +211,15 @@ def serie_mensal(cliente, termo, prazo, rejeicoes, dormir=time.sleep):
     return None
 
 
-def series_mensais_lote(cliente, termos, prazo, rejeicoes, dormir=time.sleep):
-    """Consulta até cinco termos juntos e devolve índices mensais comparáveis.
+def series_lote(cliente, termos, prazo, rejeicoes, dormir=time.sleep):
+    """Consulta até cinco termos e preserva as observações semanais do Trends.
 
     O Google Trends normaliza todos os termos da mesma requisição pela mesma
     escala. O coletor inclui uma referência comum em cada lote e calcula a
     razão produto/referência para permitir comparação aproximada entre lotes.
     Se o Trends omitir um termo, a coluna fica como NaN para permitir uma busca
-    alternativa daquele produto; a referência ausente invalida o lote.
+    alternativa daquele produto; a referência ausente invalida o lote. A série
+    mensal é derivada pelo chamador, mas a série semanal também é preservada.
     """
     termos = list(dict.fromkeys(termos))
     if not termos or len(termos) > 5:
@@ -235,7 +236,8 @@ def series_mensais_lote(cliente, termos, prazo, rejeicoes, dormir=time.sleep):
             # demais consultas. Mantém a coluna ausente como NaN para permitir
             # que a coleta tente um termo alternativo para aquele produto.
             _registrar_recuperacao(falhas, f"lote de {len(termos)} termos", tentativa)
-            return dados.reindex(columns=termos).resample("MS").mean().round(2)
+            colunas = termos + (["isPartial"] if "isPartial" in dados.columns else [])
+            return dados.reindex(columns=colunas)
         except ColetaInterrompida:
             raise
         except Exception as erro:
@@ -260,6 +262,15 @@ def series_mensais_lote(cliente, termos, prazo, rejeicoes, dormir=time.sleep):
                     erro,
                 )
     return None
+
+
+def series_mensais_lote(cliente, termos, prazo, rejeicoes, dormir=time.sleep):
+    """Compatibilidade: retorna a média mensal das observações do lote."""
+    dados = series_lote(cliente, termos, prazo, rejeicoes, dormir)
+    if dados is None:
+        return None
+    dados = dados.drop(columns=["isPartial"], errors="ignore")
+    return dados.resample("MS").mean().round(2)
 
 
 def colunas_de_meses(df):
@@ -353,6 +364,33 @@ def registros_serie(df, colunas_meses, data_coleta):
     return serie
 
 
+def registros_serie_semanal(produtos, series, series_relativas, termo_referencia, data_coleta):
+    """Formato longo: uma linha por produto e semana de referência."""
+    por_nome = produtos.set_index("produto_nome")
+    registros = []
+    for nome, serie in series.items():
+        produto = por_nome.loc[nome]
+        relativas = series_relativas[nome]
+        for semana, popularidade in serie.items():
+            if pd.isna(popularidade):
+                continue
+            relativo = relativas.get(semana)
+            registros.append(
+                {
+                    "produto_id": int(produto["produto_id"]),
+                    "produto_nome": produto["produto_nome"],
+                    "termo_trends": produto["termo_trends"],
+                    "produto_ativo": bool(produto["produto_ativo"]),
+                    "termo_referencia": termo_referencia,
+                    "data_referencia": pd.Timestamp(semana).strftime("%Y-%m-%d"),
+                    "popularidade": popularidade,
+                    "interesse_relativo_referencia": relativo,
+                    "data_coleta": data_coleta,
+                }
+            )
+    return registros
+
+
 # --- destinos ----------------------------------------------------------------------
 
 
@@ -395,7 +433,7 @@ class DestinoS3:
 def gravar_coleta(destino, base, particao, arquivos):
     """Grava os arquivos de uma coleta bem-sucedida. arquivos: {tipo: (nome, bytes)}."""
     chaves = []
-    for tipo in ("bruto", "resumo", "serie", "catalogo"):
+    for tipo in ("bruto", "resumo", "serie", "serie_semanal", "catalogo"):
         if tipo not in arquivos:
             continue
         nome, conteudo = arquivos[tipo]

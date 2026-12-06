@@ -147,6 +147,8 @@ def coletar(destino, url, email, senha, ambiente, prazo=None, cliente=None, dorm
 
         series = {}
         series_referencia = {}
+        series_semanais = {}
+        series_semanais_referencia = {}
         nomes = produtos["produto_nome"].drop_duplicates().tolist()
         produtos.insert(2, "termo_trends", produtos["produto_nome"])
         termo_referencia = os.getenv("TNF_TRENDS_REFERENCIA", TERMO_REFERENCIA_PADRAO).strip()
@@ -160,24 +162,34 @@ def coletar(destino, url, email, senha, ambiente, prazo=None, cliente=None, dorm
             referencia_lote = correspondente or termo_referencia
             termos_lote = [referencia_lote] + [n for n in nomes_lote if n.casefold() != termo_referencia.casefold()]
             logger.info("[google_trends] consultando lote %s/%s, referência '%s', %s produtos.", indice_lote + 1, len(lotes), referencia_lote, len(nomes_lote))
-            dados_lote = comum.series_mensais_lote(cliente, termos_lote, prazo, rejeicoes, dormir)
-            if dados_lote is None:
+            dados_lote_semanal = comum.series_lote(cliente, termos_lote, prazo, rejeicoes, dormir)
+            if dados_lote_semanal is None:
                 for nome in nomes_lote:
                     linha = produtos[produtos["produto_nome"] == nome].iloc[0]
                     rejeicoes.registrar("coleta externa", "Não foi possível validar a consulta do lote no Google Trends", linha["produto_id"], nome, "aviso")
             else:
-                if referencia_lote not in dados_lote.columns:
+                if referencia_lote not in dados_lote_semanal.columns:
                     rejeicoes.bloquear("estrutural", "o Google Trends não retornou a referência comum do lote")
-                dados_lote = dados_lote.reindex(meses_esperados)
+                dados_lote = dados_lote_semanal[termos_lote].resample("MS").mean().round(2).reindex(meses_esperados)
+                dados_lote_semanal_completo = (
+                    dados_lote_semanal.loc[~dados_lote_semanal["isPartial"].astype(bool)]
+                    if "isPartial" in dados_lote_semanal.columns else dados_lote_semanal
+                )
                 serie_ref = dados_lote[referencia_lote].astype("float64")
+                serie_ref_semanal = dados_lote_semanal_completo[referencia_lote].astype("float64")
                 for nome in nomes_lote:
                     termo_consultado = referencia_lote if nome.casefold() == termo_referencia.casefold() else nome
                     serie = dados_lote[termo_consultado].astype("float64")
+                    serie_semanal = dados_lote_semanal_completo[termo_consultado].astype("float64")
                     if serie.dropna().empty or (serie.fillna(0) == 0).all():
                         sem_dados_exatos.append(nome)
                     else:
                         series[nome] = serie
                         series_referencia[nome] = (serie.div(serie_ref.where(serie_ref > 0)).mul(100)).round(2)
+                        series_semanais[nome] = serie_semanal
+                        series_semanais_referencia[nome] = (
+                            serie_semanal.div(serie_ref_semanal.where(serie_ref_semanal > 0)).mul(100)
+                        ).round(2)
             if indice_lote < len(lotes) - 1:
                 prazo.garantir(rejeicoes, comum.INTERVALO_ENTRE_CONSULTAS)
                 dormir(comum.INTERVALO_ENTRE_CONSULTAS)
@@ -221,26 +233,37 @@ def coletar(destino, url, email, senha, ambiente, prazo=None, cliente=None, dorm
                     len(lotes_alternativos),
                     ", ".join(termos_alternativos),
                 )
-                dados_lote = comum.series_mensais_lote(cliente, termos_lote, prazo, rejeicoes, dormir)
-                if dados_lote is None:
+                dados_lote_semanal = comum.series_lote(cliente, termos_lote, prazo, rejeicoes, dormir)
+                if dados_lote_semanal is None:
                     lotes_alternativos_falhos.update(termos_alternativos)
                 else:
-                    if termo_referencia not in dados_lote.columns:
+                    if termo_referencia not in dados_lote_semanal.columns:
                         rejeicoes.bloquear("estrutural", "o Google Trends não retornou a referência comum do lote alternativo")
-                    dados_lote = dados_lote.reindex(meses_esperados)
+                    dados_lote = dados_lote_semanal[termos_lote].resample("MS").mean().round(2).reindex(meses_esperados)
+                    dados_lote_semanal_completo = (
+                        dados_lote_semanal.loc[~dados_lote_semanal["isPartial"].astype(bool)]
+                        if "isPartial" in dados_lote_semanal.columns else dados_lote_semanal
+                    )
                     serie_ref = dados_lote[termo_referencia].astype("float64")
+                    serie_ref_semanal = dados_lote_semanal_completo[termo_referencia].astype("float64")
                     for termo in termos_alternativos:
                         coluna_termo = next(
-                            (coluna for coluna in dados_lote.columns if coluna.casefold() == termo.casefold()),
+                            (coluna for coluna in dados_lote_semanal_completo.columns if coluna.casefold() == termo.casefold()),
                             termo,
                         )
                         serie = dados_lote[coluna_termo].astype("float64")
+                        serie_semanal = dados_lote_semanal_completo[coluna_termo].astype("float64")
                         if serie.dropna().empty or (serie.fillna(0) == 0).all():
                             continue
                         relativo = (serie.div(serie_ref.where(serie_ref > 0)).mul(100)).round(2)
+                        relativo_semanal = (
+                            serie_semanal.div(serie_ref_semanal.where(serie_ref_semanal > 0)).mul(100)
+                        ).round(2)
                         for nome, termos_nome in alternativas.items():
                             if termo in termos_nome:
-                                series_alternativas[nome][termo] = (serie.copy(), relativo.copy())
+                                series_alternativas[nome][termo] = (
+                                    serie.copy(), relativo.copy(), serie_semanal.copy(), relativo_semanal.copy()
+                                )
                 if indice_lote < len(lotes_alternativos) - 1:
                     prazo.garantir(rejeicoes, comum.INTERVALO_ENTRE_CONSULTAS)
                     dormir(comum.INTERVALO_ENTRE_CONSULTAS)
@@ -248,13 +271,15 @@ def coletar(destino, url, email, senha, ambiente, prazo=None, cliente=None, dorm
             for nome, termos_nome in alternativas.items():
                 candidatas = series_alternativas[nome]
                 if candidatas:
-                    termo_escolhido, (serie, relativo) = max(
+                    termo_escolhido, (serie, relativo, serie_semanal, relativo_semanal) = max(
                         candidatas.items(),
                         key=lambda item: item[1][1].mean()
                         if item[1][1].notna().any() else float("-inf"),
                     )
                     series[nome] = serie
                     series_referencia[nome] = relativo
+                    series_semanais[nome] = serie_semanal
+                    series_semanais_referencia[nome] = relativo_semanal
                     produtos.loc[produtos["produto_nome"] == nome, "termo_trends"] = termo_escolhido
                     logger.warning(
                         "[google_trends] produto '%s': o termo cadastrado não teve dados; "
@@ -303,6 +328,10 @@ def coletar(destino, url, email, senha, ambiente, prazo=None, cliente=None, dorm
             "bruto": (ARQUIVO_BRUTO, comum.csv_bruto(final)),
             "resumo": ("resumo.jsonl", comum.jsonl(resumo)),
             "serie": ("serie.jsonl", comum.jsonl(comum.registros_serie(final, meses, data_coleta))),
+            "serie_semanal": (
+                "serie_semanal.jsonl",
+                comum.jsonl(comum.registros_serie_semanal(produtos, series_semanais, series_semanais_referencia, termo_referencia, data_coleta)),
+            ),
             "catalogo": ("catalogo.jsonl", comum.jsonl(catalogo.to_dict("records"))),
         }
         chaves = comum.gravar_coleta(destino, BASE, particao, arquivos)

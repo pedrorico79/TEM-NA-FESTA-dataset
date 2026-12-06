@@ -44,11 +44,14 @@ arquivos-gerados/datasets/tendencias_produtos/
 ├── bruto/env=local/data_coleta=AAAA-MM-DD/tendencias_produtos_sistema.csv
 ├── resumo/env=local/data_coleta=AAAA-MM-DD/resumo.jsonl
 ├── serie/env=local/data_coleta=AAAA-MM-DD/serie.jsonl
+├── serie_semanal/env=local/data_coleta=AAAA-MM-DD/serie_semanal.jsonl
 ├── catalogo/env=local/data_coleta=AAAA-MM-DD/catalogo.jsonl
 └── rejeicoes/env=local/data_coleta=AAAA-MM-DD/rejeicoes.jsonl
 ```
 
 `catalogo.jsonl` contém todos os produtos, seu status ativo/inativo e o termo escolhido em `termo_trends`; se nenhuma alternativa retornar dados, registra as alternativas tentadas. `serie.jsonl` e `resumo.jsonl` incluem `produto_ativo`, o termo que retornou dados, o termo de referência e as métricas relativas para os produtos com dados; itens sem dados no Trends ficam nas rejeições como aviso, mas continuam preservados no catálogo.
+
+`serie_semanal.jsonl` preserva os pontos semanais retornados pelo Google Trends e os índices relativos à referência comum. A série mensal continua sendo usada para as métricas sazonais; o gráfico de evolução usa a série semanal, com mais detalhe em períodos como 90 dias.
 
 ## Execução na AWS
 
