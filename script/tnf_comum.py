@@ -366,7 +366,7 @@ def registros_serie(df, colunas_meses, data_coleta):
 
 def registros_serie_semanal(produtos, series, series_relativas, termo_referencia, data_coleta):
     """Formato longo: uma linha por produto e semana de referência."""
-    por_nome = produtos.set_index("produto_nome")
+    por_nome = produtos.drop_duplicates("produto_nome", keep="first").set_index("produto_nome")
     registros = []
     for nome, serie in series.items():
         produto = por_nome.loc[nome]
@@ -378,7 +378,7 @@ def registros_serie_semanal(produtos, series, series_relativas, termo_referencia
             registros.append(
                 {
                     "produto_id": int(produto["produto_id"]),
-                    "produto_nome": produto["produto_nome"],
+                    "produto_nome": nome,
                     "termo_trends": produto["termo_trends"],
                     "produto_ativo": bool(produto["produto_ativo"]),
                     "termo_referencia": termo_referencia,
