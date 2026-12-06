@@ -211,17 +211,19 @@ def serie_mensal(cliente, termo, prazo, rejeicoes, dormir=time.sleep):
     return None
 
 
-def series_lote(cliente, termos, prazo, rejeicoes, dormir=time.sleep):
+def series_lote(cliente, termos, prazo, rejeicoes, dormir=time.sleep, referencias=None):
     """Consulta até cinco termos e preserva as observações semanais do Trends.
 
     O Google Trends normaliza todos os termos da mesma requisição pela mesma
-    escala. O coletor inclui uma referência comum em cada lote e calcula a
-    razão produto/referência para permitir comparação aproximada entre lotes.
+    escala. O coletor inclui termos de referência comuns em cada lote e calcula
+    a razão produto/referências para permitir comparação aproximada entre lotes.
     Se o Trends omitir um termo, a coluna fica como NaN para permitir uma busca
-    alternativa daquele produto; a referência ausente invalida o lote. A série
-    mensal é derivada pelo chamador, mas a série semanal também é preservada.
+    alternativa daquele produto; se qualquer referência comum faltar, o lote
+    é inválido. A série mensal é derivada pelo chamador, mas a série semanal
+    também é preservada.
     """
     termos = list(dict.fromkeys(termos))
+    referencias = list(dict.fromkeys(referencias or termos[:1]))
     if not termos or len(termos) > 5:
         rejeicoes.bloquear("estrutural", "lote do Google Trends precisa ter de 1 a 5 termos")
     falhas = []
@@ -230,12 +232,38 @@ def series_lote(cliente, termos, prazo, rejeicoes, dormir=time.sleep):
         try:
             cliente.build_payload(termos, cat=0, timeframe="today 12-m", geo="BR-SP")
             dados = cliente.interest_over_time()
-            if dados.empty or termos[0] not in dados.columns:
-                raise ValueError("o Google Trends não retornou dados ou a referência comum do lote")
+            colunas_por_nome = {
+                str(coluna).casefold(): coluna
+                for coluna in dados.columns
+                if coluna != "isPartial"
+            }
+            referencias_ausentes = [
+                termo for termo in referencias
+                if termo.casefold() not in colunas_por_nome
+            ]
+            if dados.empty or referencias_ausentes:
+                raise ValueError(
+                    "o Google Trends não retornou todas as referências comuns do lote"
+                )
+            referencias_sem_busca = [
+                termo for termo in referencias
+                if not (dados[colunas_por_nome[termo.casefold()]].fillna(0) > 0).any()
+            ]
+            if referencias_sem_busca:
+                raise ValueError(
+                    "o Google Trends não retornou interesse para todas as referências comuns do lote"
+                )
             # O Trends pode omitir um termo de baixo volume sem invalidar as
             # demais consultas. Mantém a coluna ausente como NaN para permitir
             # que a coleta tente um termo alternativo para aquele produto.
             _registrar_recuperacao(falhas, f"lote de {len(termos)} termos", tentativa)
+            renomear = {
+                colunas_por_nome[termo.casefold()]: termo
+                for termo in termos
+                if termo.casefold() in colunas_por_nome
+                and colunas_por_nome[termo.casefold()] != termo
+            }
+            dados = dados.rename(columns=renomear)
             colunas = termos + (["isPartial"] if "isPartial" in dados.columns else [])
             return dados.reindex(columns=colunas)
         except ColetaInterrompida:

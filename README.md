@@ -5,9 +5,9 @@ Este repositório coleta os produtos ativos e inativos não deletados do Tem na 
 ## Fluxo de dados
 
 1. A API do sistema devolve os produtos ativos e inativos não deletados (`id`, `nome`, `precoVenda` e `ativo`); a consulta não envia o filtro `ativos=true`.
-2. O coletor consulta até quatro produtos por lote junto de uma referência comum (padrão: `Bolo de Chocolate`) para obter séries na mesma escala, em São Paulo (`BR-SP`). A referência fixa normaliza os lotes; não representa vendas nem concorrência. Se for alterada por `TNF_TRENDS_REFERENCIA`, os índices passam a usar outra base e não devem ser comparados diretamente com coletas feitas com a referência anterior.
+2. O coletor consulta até três produtos por lote junto de duas referências comuns (padrão: `Brigadeiro` e `Brownie`) para obter séries na mesma escala, em São Paulo (`BR-SP`). A base de comparação é a média geométrica das referências configuradas. Elas não representam vendas nem concorrência. A configuração opcional `TNF_TRENDS_REFERENCIAS` aceita de dois a quatro termos separados por vírgula ou `|`; alterar os termos muda a base do índice e impede comparação direta com coletas antigas.
 3. Se o nome completo começar com `Cento de` e não tiver série suficiente, uma segunda consulta tenta o nome do doce sem esse prefixo. Sabores separados por `/`, vírgula ou `e` são consultados individualmente; quando mais de um retorna dados, usa-se o de maior interesse relativo médio. O produto continua identificado pelo nome e ID originais; `termo_trends` guarda o termo escolhido. Se a alternativa funcionar, a coleta registra um aviso informativo e inclui o produto; só registra rejeição quando nenhuma alternativa encontra dados.
-4. O índice `interesse_relativo_referencia` é a razão produto/referência × 100. Ele ajuda a comparar os lotes, mas continua sendo um índice relativo do Trends, não volume absoluto de buscas.
+4. O índice `interesse_relativo_referencia` compara o interesse do produto com a média geométrica das referências comuns × 100. Ele ajuda a comparar os lotes, mas continua sendo um índice relativo do Trends, não volume absoluto de buscas.
 5. O coletor grava o CSV bruto e as representações JSON Lines no layout bronze.
 6. A infraestrutura cadastra as tabelas no Glue e consulta os dados pelo Athena.
 
@@ -63,7 +63,7 @@ Na infraestrutura, rode `infra dataset run dev` ou `infra dataset run prod` para
 
 O endpoint do backend lista ativos e inativos não deletados quando o parâmetro `ativos` é omitido. O coletor preserva `produto_ativo` e gera `catalogo.jsonl`; produtos deletados logicamente continuam fora do catálogo. Na massa de demonstração, Cheesecake, Donut e Cupcake são inativos para exercitar a dashboard comercial.
 
-Os produtos são consultados em lotes com uma referência comum (`TNF_TRENDS_REFERENCIA`, padrão `Bolo de Chocolate`). Se `Cento de <doce>` não tiver dados, o coletor tenta o doce sem o prefixo. Em nomes com vários sabores separados por `/`, vírgula ou `e`, consulta cada sabor e escolhe o de maior interesse relativo médio; `termo_trends` registra o termo selecionado. A série inclui o índice nativo do Trends e `interesse_relativo_referencia`, razão entre produto e referência. A métrica relativa permite comparar lotes com mais cuidado; ela não representa buscas absolutas, vendas ou número de pessoas.
+Os produtos são consultados em lotes com referências comuns (`TNF_TRENDS_REFERENCIAS`, padrão `Brigadeiro` e `Brownie`). Se `Cento de <doce>` não tiver dados, o coletor tenta o doce sem o prefixo. Em nomes com vários sabores separados por `/`, vírgula ou `e`, consulta cada sabor e escolhe o de maior interesse relativo médio; `termo_trends` registra o termo selecionado. A série inclui o índice nativo do Trends e `interesse_relativo_referencia`, calculado contra a média geométrica das referências. A métrica relativa permite comparar lotes com mais cuidado; ela não representa buscas absolutas, vendas ou número de pessoas.
 
 ## Saídas locais para Grafana
 
