@@ -19,6 +19,7 @@ import os
 import re
 import sys
 import time
+import traceback
 
 import pandas as pd
 
@@ -409,8 +410,25 @@ def handler(event, context):
             comum.Prazo(restante_ms),
         )
     except Exception as erro:
-        # Guarda só o tipo da exceção para não levar dados sensíveis aos logs.
-        logger.error("[execucao] falha inesperada: %s", erro.__class__.__name__)
+        # Registra a origem no código sem expor a mensagem ou os valores da exceção.
+        quadros = traceback.extract_tb(erro.__traceback__)
+        quadro = next(
+            (
+                item
+                for item in reversed(quadros)
+                if os.path.basename(item.filename) in {"tnf_tendencias.py", "tnf_comum.py"}
+            ),
+            None,
+        )
+        if quadro:
+            logger.error(
+                "[execucao] falha inesperada: %s em %s:%s",
+                erro.__class__.__name__,
+                quadro.name,
+                quadro.lineno,
+            )
+        else:
+            logger.error("[execucao] falha inesperada: %s", erro.__class__.__name__)
         resultado = {
             "status": "falha",
             "base": BASE,
